@@ -1,5 +1,4 @@
 use std::{
-    cmp::Ordering,
     fs,
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -8,14 +7,12 @@ use std::{
 
 use dashmap::DashMap;
 use directories::ProjectDirs;
-use jiff::{Span, Timestamp, ToSpan};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use url::Url;
 
 use crate::{args::Args, error::Result};
-
-pub(crate) const MAX_SPAN_SEC: i64 = 631_107_417_600;
 
 /// Options for loading cache
 #[derive(Copy, Clone, Debug)]
@@ -26,10 +23,10 @@ pub(crate) enum CachePath<'a> {
 }
 
 /// Describes a sitemap result that can be serialized to disk
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CacheValue {
     pub(crate) timestamp: Timestamp,
-    pub(crate) retry_after: Option<Span>,
+    pub(crate) retry_after: Option<SignedDuration>,
     pub(crate) last_modified: Option<String>,
     pub(crate) etag: Option<String>,
     pub(crate) body: Option<String>,
@@ -42,29 +39,6 @@ pub(crate) fn get_cache_path() -> Option<PathBuf> {
     }
     None
 }
-
-fn spans_equal(a: &Span, b: &Span) -> bool {
-    // The spans we generate contain only time units, so `compare` never
-    // needs a relative datetime and cannot error.
-    a.compare(b)
-        .expect("time-only spans never require a relative datetime")
-        == Ordering::Equal
-}
-
-impl PartialEq for CacheValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.timestamp == other.timestamp
-            && self.last_modified == other.last_modified
-            && self.etag == other.etag
-            && self.body == other.body
-            && match (&self.retry_after, &other.retry_after) {
-                (Some(a), Some(b)) => spans_equal(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-}
-impl Eq for CacheValue {}
 
 pub(crate) type Cache = DashMap<Url, CacheValue>;
 
@@ -101,30 +75,16 @@ impl StoreExt for Cache {
     }
 
     fn load<T: AsRef<Path>>(path: T, max_age_secs: u64, now: Timestamp) -> Result<Cache> {
-        let clamped_secs: i64 = max_age_secs.min(MAX_SPAN_SEC as u64).cast_signed();
+        let clamped_secs = i64::try_from(max_age_secs).unwrap_or(i64::MAX);
         let f = fs::File::open(path)?;
         // Acquire a shared lock so multiple readers can coexist, but no writers
         f.lock_shared()?;
         let r = BufReader::new(f);
         let map: DashMap<Url, CacheValue> = serde_json::from_reader(r)?;
 
-        // Remove entries older than `max_age_secs`
-        let current_ts = now;
-        let threshold = clamped_secs.seconds();
-        let keys_to_remove: Vec<Url> = map
-            .iter()
-            .filter_map(|entry| {
-                let v = entry.value();
-                if (current_ts - v.timestamp).compare(threshold).ok()? == std::cmp::Ordering::Less {
-                    None
-                } else {
-                    Some(entry.key().clone())
-                }
-            })
-            .collect();
-        for k in keys_to_remove {
-            map.remove(&k);
-        }
+        // Remove entries older than `max_age_secs`.
+        let threshold = SignedDuration::from_secs(clamped_secs);
+        map.retain(|_, v| (now - v.timestamp) < threshold);
 
         Ok(map)
     }
@@ -207,14 +167,15 @@ mod tests {
     use std::collections::HashMap;
     use std::{fs::File, thread::sleep, time::Duration as StdDuration};
 
-    use jiff::{Span, Timestamp};
+    use jiff::{SignedDuration, Timestamp};
     use tempfile::NamedTempFile;
     use tempfile::TempDir;
     use url::Url;
 
     use hegel::TestCase;
-    use hegel::extras::jiff as jiff_gs;
     use hegel::generators::{self, Generator};
+
+    use crate::jiff_generators;
 
     use super::*;
 
@@ -241,48 +202,20 @@ mod tests {
             })
     }
 
-    // A `CacheValue` with arbitrary fields. All are optional except `timestamp`,
-    // and the retry span is kept within what jiff can represent.
+    // A `CacheValue` with arbitrary fields.
     #[hegel::composite]
     fn cache_values(tc: &hegel::TestCase) -> CacheValue {
-        // retry_after only ever holds a time-only span in production, so we
-        // generate seconds rather than jiff_gs::spans(): its calendar-unit spans
-        // are out of domain and would trip the time-only `spans_equal`.
-        let retry_after = tc.draw(generators::optional(
-            generators::integers::<i64>()
-                .min_value(0)
-                .max_value(MAX_SPAN_SEC),
-        ));
         // The string fields are opaque cache payloads; capping their length keeps
         // per-case entropy modest when many values populate a collection, while
         // still exercising escaping and unicode.
         let text = || generators::optional(generators::text().max_size(64));
         CacheValue {
-            timestamp: tc.draw(jiff_gs::timestamps()),
-            retry_after: retry_after.map(|secs| Span::new().seconds(secs)),
+            timestamp: tc.draw(jiff_generators::timestamps()),
+            retry_after: tc.draw(generators::optional(jiff_generators::signed_durations())),
             last_modified: tc.draw(text()),
             etag: tc.draw(text()),
             body: tc.draw(text()),
         }
-    }
-
-    // `spans_equal` agrees with integer-seconds equality across the full range of
-    // representable spans.
-    #[hegel::test]
-    fn spans_equal_behavior(tc: hegel::TestCase) {
-        let a_secs = tc.draw(
-            generators::integers::<i64>()
-                .min_value(-MAX_SPAN_SEC)
-                .max_value(MAX_SPAN_SEC),
-        );
-        let b_secs = tc.draw(
-            generators::integers::<i64>()
-                .min_value(-MAX_SPAN_SEC)
-                .max_value(MAX_SPAN_SEC),
-        );
-        let a = Span::new().seconds(a_secs);
-        let b = Span::new().seconds(b_secs);
-        assert_eq!(spans_equal(&a, &b), a_secs == b_secs);
     }
 
     // A value with all-None optional fields survives a store/load round-trip.
@@ -319,8 +252,8 @@ mod tests {
 
         let loaded_large =
             Cache::load(tmp.path(), u64::MAX, Timestamp::now()).expect("load succeeds");
-        let loaded_clamped =
-            Cache::load(tmp.path(), MAX_SPAN_SEC as u64, Timestamp::now()).expect("load succeeds");
+        let loaded_clamped = Cache::load(tmp.path(), i64::MAX.cast_unsigned(), Timestamp::now())
+            .expect("load succeeds");
 
         assert!(loaded_large.contains_key(&url));
         assert!(loaded_clamped.contains_key(&url));
@@ -369,7 +302,7 @@ mod tests {
         );
 
         let now = bounded_timestamp(now_secs);
-        let max_age_span = Span::new().seconds(i64::from(max_age));
+        let max_age_duration = SignedDuration::from_secs(i64::from(max_age));
 
         let cache: Cache = DashMap::new();
         for i in 0..n {
@@ -377,7 +310,7 @@ mod tests {
             let mut value = tc.draw(cache_values());
             // Make every even-indexed entry older than max_age.
             if i % 2 == 0 {
-                value.timestamp = now - max_age_span - Span::new().seconds(1);
+                value.timestamp = now - max_age_duration - SignedDuration::from_secs(1);
             } else {
                 value.timestamp = now;
             }
@@ -389,7 +322,7 @@ mod tests {
         let loaded = Cache::load(tmp.path(), max_age.into(), now).expect("load succeeds");
 
         for entry in &cache {
-            let cutoff = now - max_age_span;
+            let cutoff = now - max_age_duration;
             let should_keep = entry.value().timestamp > cutoff;
             assert_eq!(loaded.contains_key(entry.key()), should_keep);
         }
@@ -447,7 +380,7 @@ mod tests {
         }
 
         #[invariant]
-        fn agrees_with_model(&mut self, _tc: TestCase) {
+        fn agrees_with_model(&self, _tc: TestCase) {
             assert_eq!(self.subject.len(), self.model.len());
             for (url, value) in &self.model {
                 let got = self.subject.get(url).expect("model key present in subject");

@@ -58,10 +58,17 @@ pub fn normalize_etag(s: &str) -> String {
 /// can be exercised directly. Each function takes plain values and returns a plain
 /// decision; the coordinator (`fetch`) performs the I/O around it.
 pub(crate) mod logic {
-    use jiff::{Span, Timestamp, ToSpan};
+    use jiff::{SignedDuration, Timestamp, fmt::rfc2822::DateTimeParser};
     use reqwest::StatusCode;
 
-    use crate::cache::{CacheValue, MAX_SPAN_SEC};
+    use crate::cache::CacheValue;
+
+    // Default to 4 hours when a 429 omits Retry-After or uses an unparseable
+    // value. Four hours matches the CLI help text in args.rs and gives rate
+    // limits time to reset between periodic runs.
+    const DEFAULT_RETRY_AFTER: SignedDuration = SignedDuration::from_hours(4);
+
+    static RFC2822_PARSER: DateTimeParser = DateTimeParser::new();
 
     /// The conditional-request headers to attach to a fetch, derived from cache.
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -90,7 +97,7 @@ pub(crate) mod logic {
             last_modified: Option<String>,
         },
         /// 429 with an existing entry: record the retry window and serve cache.
-        RateLimited { retry_after: Span },
+        RateLimited { retry_after: SignedDuration },
         /// 429 with no cached entry: there is nothing to serve.
         RateLimitedNoCache,
         /// Any other status code.
@@ -104,11 +111,10 @@ pub(crate) mod logic {
             .is_some_and(|retry| match cv.timestamp.checked_add(retry) {
                 Ok(deadline) => deadline > now,
                 // The cache file is user-editable JSON, so the deadline can
-                // overflow jiff's range or the span can carry calendar units
-                // that need a relative date. Fall back to the span's sign: a
-                // positive span puts the deadline in the far future (gate
-                // open), a negative one in the far past (closed).
-                Err(_) => retry.signum() > 0,
+                // overflow jiff's Timestamp range. Fall back to the duration's
+                // sign: a positive duration puts the deadline in the far future
+                // (gate open), a negative one in the far past (closed).
+                Err(_) => retry.is_positive(),
             })
     }
 
@@ -124,25 +130,20 @@ pub(crate) mod logic {
             })
     }
 
-    /// Parse a `Retry-After` header into a `Span` relative to `now`, accepting
-    /// both forms RFC 9110 allows: delta-seconds and an HTTP-date. Defaults to
-    /// 4 hours when the header is absent or in neither form. Values are
-    /// clamped to the span jiff can represent (`MAX_SPAN_SEC`) so a hostile
-    /// header cannot panic a fetch.
-    pub(crate) fn parse_retry_after(header: Option<&str>, now: Timestamp) -> Span {
+    /// Parse a `Retry-After` header into a `SignedDuration` relative to `now`,
+    /// accepting both forms RFC 9110 allows: delta-seconds and an HTTP-date.
+    /// Defaults to 4 hours when the header is absent or in neither form.
+    pub(crate) fn parse_retry_after(header: Option<&str>, now: Timestamp) -> SignedDuration {
         let Some(header) = header else {
-            return 4.hours();
+            return DEFAULT_RETRY_AFTER;
         };
         if let Ok(secs) = header.parse::<i64>() {
-            return secs.clamp(-MAX_SPAN_SEC, MAX_SPAN_SEC).seconds();
+            return SignedDuration::from_secs(secs);
         }
-        if let Ok(date) = jiff::fmt::rfc2822::parse(header) {
-            // Whole seconds, consistent with the delta form; a date in the
-            // past yields a negative span and the gate stays closed.
-            let secs = date.timestamp().as_second() - now.as_second();
-            return secs.clamp(-MAX_SPAN_SEC, MAX_SPAN_SEC).seconds();
+        if let Ok(date) = RFC2822_PARSER.parse_timestamp(header) {
+            return date - now;
         }
-        4.hours()
+        DEFAULT_RETRY_AFTER
     }
 
     /// Decide what to do with a response given its status, the already-normalized
@@ -438,23 +439,25 @@ impl Fetcher for Url {
 mod tests {
     use std::sync::Arc;
 
-    use jiff::{Span, Timestamp, ToSpan};
+    use jiff::fmt::rfc2822::{DateTimeParser, DateTimePrinter};
+    use jiff::{SignedDuration, Timestamp};
     use reqwest::StatusCode;
     use url::Url;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use hegel::extras::jiff as jiff_gs;
     use hegel::generators;
 
-    use crate::cache::{Cache, CacheValue, MAX_SPAN_SEC};
+    use crate::cache::{Cache, CacheValue};
     use crate::error::Error;
+    use crate::jiff_generators;
 
     use super::{Fetcher, build_client, logic, normalize_etag};
 
-    // Bounds for gate timestamps/spans. 50e9 seconds is ~1585 years past the
-    // epoch; a timestamp plus a span stays under jiff's Timestamp::MAX, while
-    // `now` (up to 200e9s) can still fall on either side of any deadline.
+    // Bounds for gate timestamps and durations. 50e9 seconds is ~1585 years
+    // past the epoch; a timestamp plus a duration stays under jiff's
+    // Timestamp::MAX, while `now` (up to 200e9s) can still fall on either side
+    // of any deadline.
     const GATE_SECONDS_MAX: i64 = 50_000_000_000;
     const GATE_NOW_MAX: i64 = 200_000_000_000;
 
@@ -470,21 +473,11 @@ mod tests {
         )
     }
 
-    // retry_after only ever holds a time-only span (seconds, from parse_retry_after),
-    // so we generate seconds rather than jiff_gs::spans(), whose calendar-unit spans
-    // are outside this domain and would trip cache::spans_equal.
-    #[hegel::composite]
-    fn retry_spans(tc: &hegel::TestCase) -> Span {
-        let secs = tc.draw(generators::integers::<i64>());
-        // Clamp to the span jiff can represent (see cache::MAX_SPAN_SEC).
-        Span::new().seconds(secs.clamp(0, MAX_SPAN_SEC))
-    }
-
     #[hegel::composite]
     fn cache_values(tc: &hegel::TestCase) -> CacheValue {
         CacheValue {
-            timestamp: tc.draw(jiff_gs::timestamps()),
-            retry_after: tc.draw(generators::optional(retry_spans())),
+            timestamp: tc.draw(jiff_generators::timestamps()),
+            retry_after: tc.draw(generators::optional(jiff_generators::signed_durations())),
             last_modified: tc.draw(generators::optional(generators::text())),
             etag: tc.draw(generators::optional(generators::text())),
             body: tc.draw(generators::optional(generators::text())),
@@ -495,17 +488,17 @@ mod tests {
     #[hegel::test]
     fn parse_retry_after_never_panics(tc: hegel::TestCase) {
         let header = tc.draw(generators::optional(generators::text()));
-        let now = tc.draw(jiff_gs::timestamps());
+        let now = tc.draw(jiff_generators::timestamps());
         let _ = logic::parse_retry_after(header.as_deref(), now);
     }
 
-    // An integer header yields that many seconds, clamped to jiff's span range.
+    // An integer header yields that many seconds across the full i64 range.
     #[hegel::test]
-    fn parse_retry_after_clamps_integer_seconds(tc: hegel::TestCase) {
+    fn parse_retry_after_parses_integer_seconds(tc: hegel::TestCase) {
         let secs = tc.draw(generators::integers::<i64>());
-        let now = tc.draw(jiff_gs::timestamps());
-        let span = logic::parse_retry_after(Some(&secs.to_string()), now);
-        assert_eq!(span.get_seconds(), secs.clamp(-MAX_SPAN_SEC, MAX_SPAN_SEC));
+        let now = tc.draw(jiff_generators::timestamps());
+        let duration = logic::parse_retry_after(Some(&secs.to_string()), now);
+        assert_eq!(duration, SignedDuration::from_secs(secs));
     }
 
     // Anything that is neither delta-seconds nor an HTTP-date falls back to
@@ -522,26 +515,26 @@ mod tests {
         tc.assume(
             header
                 .as_deref()
-                .is_none_or(|s| jiff::fmt::rfc2822::parse(s).is_err()),
+                .is_none_or(|s| DateTimeParser::new().parse_timestamp(s).is_err()),
         );
-        let now = tc.draw(jiff_gs::timestamps());
-        let span = logic::parse_retry_after(header.as_deref(), now);
-        assert_eq!(span.fieldwise(), 4.hours().fieldwise());
+        let now = tc.draw(jiff_generators::timestamps());
+        let duration = logic::parse_retry_after(header.as_deref(), now);
+        assert_eq!(duration, SignedDuration::from_hours(4));
     }
 
     // The IMF-fixdate form servers actually send, GMT zone and all.
     #[test]
     fn parse_retry_after_accepts_imf_fixdate() {
         let now: Timestamp = "2003-06-10T04:00:00Z".parse().unwrap();
-        let span = logic::parse_retry_after(Some("Tue, 10 Jun 2003 05:00:00 GMT"), now);
-        assert_eq!(span.get_seconds(), 3600);
+        let duration = logic::parse_retry_after(Some("Tue, 10 Jun 2003 05:00:00 GMT"), now);
+        assert_eq!(duration, SignedDuration::from_secs(3600));
     }
 
-    // A date-form header yields exactly the seconds between now and the date,
-    // round-tripping through jiff's RFC 2822 printer. Past dates go negative.
+    // A date-form header yields exactly the duration between now and the date,
+    // round-tripping through jiff's RFC 9110 printer. Past dates go negative.
     #[hegel::test]
     fn parse_retry_after_handles_http_dates(tc: hegel::TestCase) {
-        // Bounded integers rather than jiff_gs::timestamps(): RFC 2822 only
+        // Bounded integers rather than jiff_generators::timestamps(): RFC 9110 only
         // prints four-digit positive years, so the native generator's full
         // ±9999y range would reject about half its draws, and constructing
         // the printable domain directly also gives an exact integer oracle.
@@ -555,19 +548,19 @@ mod tests {
                 .min_value(0)
                 .max_value(GATE_SECONDS_MAX),
         );
-        let date = Timestamp::from_second(date_secs)
-            .unwrap()
-            .to_zoned(jiff::tz::TimeZone::UTC);
-        let header = jiff::fmt::rfc2822::to_string(&date).unwrap();
+        let date = Timestamp::from_second(date_secs).unwrap();
+        let header = DateTimePrinter::new()
+            .timestamp_to_rfc9110_string(&date)
+            .unwrap();
 
-        let span =
+        let duration =
             logic::parse_retry_after(Some(&header), Timestamp::from_second(now_secs).unwrap());
-        assert_eq!(span.get_seconds(), date_secs - now_secs);
+        assert_eq!(duration, SignedDuration::from_secs(date_secs - now_secs));
     }
 
     // The gate is open exactly when the retry deadline is still in the future.
     // An independent integer-seconds computation is the oracle for jiff's
-    // Timestamp + Span arithmetic.
+    // Timestamp + SignedDuration arithmetic.
     #[hegel::test]
     fn gate_open_iff_deadline_after_now(tc: hegel::TestCase) {
         let ts_secs = tc.draw(
@@ -588,7 +581,7 @@ mod tests {
 
         let cv = CacheValue {
             timestamp: Timestamp::from_second(ts_secs).unwrap(),
-            retry_after: Some(Span::new().seconds(retry_secs)),
+            retry_after: Some(SignedDuration::from_secs(retry_secs)),
             last_modified: None,
             etag: None,
             body: None,
@@ -605,22 +598,22 @@ mod tests {
 
     // The gate must answer, never panic, for any entry a cache file can hold:
     // the file is user-editable JSON, so timestamp + retry may overflow jiff's
-    // range or carry calendar units that cannot be added to a timestamp. The
-    // explicit boundary branches make the overflowing corner reachable.
+    // Timestamp range. The explicit boundary branches make the overflowing
+    // corner reachable.
     #[hegel::test]
     fn gate_never_panics_for_any_cache_value(tc: hegel::TestCase) {
         let mut cv = tc.draw(cache_values());
         cv.timestamp = tc.draw(hegel::one_of!(
-            jiff_gs::timestamps(),
+            jiff_generators::timestamps(),
             generators::just(Timestamp::MAX),
             generators::just(Timestamp::MIN),
         ));
         cv.retry_after = tc.draw(generators::optional(hegel::one_of!(
-            jiff_gs::spans(),
-            generators::just(MAX_SPAN_SEC.seconds()),
-            generators::just(Span::new().years(1)),
+            jiff_generators::signed_durations(),
+            generators::just(SignedDuration::MAX),
+            generators::just(SignedDuration::MIN),
         )));
-        let now = tc.draw(jiff_gs::timestamps());
+        let now = tc.draw(jiff_generators::timestamps());
         let _ = logic::retry_after_gate_open(&cv, now);
     }
 
@@ -629,7 +622,7 @@ mod tests {
     fn gate_closed_without_retry_after(tc: hegel::TestCase) {
         let mut cv = tc.draw(cache_values());
         cv.retry_after = None;
-        let now = tc.draw(jiff_gs::timestamps());
+        let now = tc.draw(jiff_generators::timestamps());
         assert!(!logic::retry_after_gate_open(&cv, now));
     }
 
@@ -657,7 +650,7 @@ mod tests {
         let last_modified = tc.draw(generators::optional(generators::text()));
         let body = tc.draw(generators::optional(generators::text()));
         let had_cache_entry = tc.draw(generators::booleans());
-        let now = tc.draw(jiff_gs::timestamps());
+        let now = tc.draw(jiff_generators::timestamps());
 
         let disp = logic::disposition(
             status,
@@ -689,7 +682,7 @@ mod tests {
         let last_modified = tc.draw(generators::optional(generators::text()));
         let body = tc.draw(generators::optional(generators::text()));
         let had_cache_entry = tc.draw(generators::booleans());
-        let now = tc.draw(jiff_gs::timestamps());
+        let now = tc.draw(jiff_generators::timestamps());
         let disp = logic::disposition(
             StatusCode::NOT_MODIFIED,
             etag.as_deref(),
@@ -723,7 +716,7 @@ mod tests {
     fn disposition_too_many_requests_depends_on_cache(tc: hegel::TestCase) {
         let retry_after = tc.draw(generators::optional(generators::text()));
         let had_cache_entry = tc.draw(generators::booleans());
-        let now = tc.draw(jiff_gs::timestamps());
+        let now = tc.draw(jiff_generators::timestamps());
         let disp = logic::disposition(
             StatusCode::TOO_MANY_REQUESTS,
             None,
@@ -734,13 +727,10 @@ mod tests {
             now,
         );
         if had_cache_entry {
-            let logic::Disposition::RateLimited { retry_after: span } = disp else {
+            let logic::Disposition::RateLimited { retry_after: dur } = disp else {
                 panic!("expected RateLimited, got {disp:?}");
             };
-            assert_eq!(
-                span.fieldwise(),
-                logic::parse_retry_after(retry_after.as_deref(), now).fieldwise()
-            );
+            assert_eq!(dur, logic::parse_retry_after(retry_after.as_deref(), now));
         } else {
             assert!(matches!(disp, logic::Disposition::RateLimitedNoCache));
         }
@@ -754,7 +744,7 @@ mod tests {
         tc.assume(!(200..=299).contains(&code) && code != 304 && code != 429);
         let status = StatusCode::from_u16(code).expect("100..=599 is valid");
         let had_cache_entry = tc.draw(generators::booleans());
-        let now = tc.draw(jiff_gs::timestamps());
+        let now = tc.draw(jiff_generators::timestamps());
 
         let disp = logic::disposition(status, None, None, None, had_cache_entry, None, now);
         let logic::Disposition::Unexpected { status: s } = disp else {
@@ -1201,7 +1191,7 @@ mod tests {
             .expect("served cache on 429");
         assert_eq!(body, cached_body);
         let entry = cache.get(&url).expect("entry present");
-        assert_eq!(entry.retry_after.unwrap().get_seconds(), 120);
+        assert_eq!(entry.retry_after, Some(SignedDuration::from_secs(120)));
     }
 
     // A redirected sitemap is still fetched and cached under the original URL,

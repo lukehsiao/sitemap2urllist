@@ -121,6 +121,47 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) mod jiff_generators {
+    use hegel::PrintableGenerator;
+    use hegel::generators::{self, Generator, temporal};
+    use jiff::{SignedDuration, Timestamp};
+
+    // 10^9 nanoseconds per second, matching jiff's subsecond precision.
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+    fn to_instant(ts: Timestamp) -> temporal::Instant {
+        let nanos = ts.as_nanosecond();
+        temporal::Instant::new(
+            i64::try_from(nanos.div_euclid(NANOS_PER_SECOND))
+                .expect("jiff Timestamp seconds fit in i64"),
+            u32::try_from(nanos.rem_euclid(NANOS_PER_SECOND))
+                .expect("subsec nanoseconds fit in u32"),
+        )
+    }
+
+    /// Generate any valid `jiff::Timestamp` using Hegel's engine-backed
+    /// temporal generator.
+    pub(crate) fn timestamps() -> impl PrintableGenerator<Timestamp> {
+        generators::temporal::instants()
+            .min_value(to_instant(Timestamp::MIN))
+            .max_value(to_instant(Timestamp::MAX))
+            .map(|i| {
+                Timestamp::new(i.second, i.nanosecond.cast_signed())
+                    .expect("instant is within jiff Timestamp bounds")
+            })
+            .print_with(|ts, printer| printer.text(&ts.to_string()))
+    }
+
+    /// Generate any valid `jiff::SignedDuration` using Hegel's engine-backed
+    /// temporal generator.
+    pub(crate) fn signed_durations() -> impl PrintableGenerator<SignedDuration> {
+        generators::temporal::durations()
+            .map(|d| SignedDuration::new(d.seconds, d.nanoseconds))
+            .print_with(|d, printer| printer.text(&d.to_string()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
