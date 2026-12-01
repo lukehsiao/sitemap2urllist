@@ -1,7 +1,6 @@
 use clap::Parser;
 use miette::Result;
 use std::io;
-use tracing_log::AsTrace;
 
 use sitemap2urllist::{self, args::Args};
 
@@ -12,7 +11,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(format!(
             "sitemap2urllist={}",
-            args.verbose.log_level_filter().as_trace()
+            args.verbose.tracing_level_filter()
         ))
         .with_writer(io::stderr)
         .init();

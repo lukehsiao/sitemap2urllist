@@ -5,7 +5,6 @@ edition = "2024"
 authors = ["Luke Hsiao <luke@hsiao.dev>"]
 description = "Read a sitemap and output a list of URLs."
 repository = "https://github.com/lukehsiao/sitemap2urllist"
-homepage = "https://github.com/lukehsiao/sitemap2urllist"
 license = "BlueOak-1.0.0"
 keywords = ["sitemap", "urllist"]
 categories = ["command-line-utilities"]
@@ -27,22 +26,19 @@ pkg-fmt = "zip"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "wrap_help", "cargo"] }
-clap-verbosity-flag = "3.0.4"
+clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 dashmap = { version = "6.2.1", features = ["serde"] }
 directories = "6.0.0"
 flate2 = "1.1.11"
-humantime = "2.4.0"
-jiff = { version = "1.0.3", features = ["serde"] }
-log = "0.4.35"
+jiff = { version = "1.0.3", default-features = false, features = ["std", "serde"] }
 miette = { version = "7.6.0", features = ["fancy"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 reqwest = { version = "0.13.5", features = ["gzip", "brotli", "zstd", "deflate"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync"] }
 tracing = "0.1.44"
-tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 url = { version = "2.5.9", features = ["serde"] }
 
